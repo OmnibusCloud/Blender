@@ -80,6 +80,8 @@ class FakePyocClient:
         self.next_operation = 100
         self.queue: list = []
         self.job_status = "Completed"
+        self.job_progress = 1.0
+        self.job_distributed_progress = None
         self.variables: dict[str, dict] = {}
         self.variable_errors: dict[str, str] = {}
         self.assets: dict[str, dict] = {}
@@ -153,7 +155,10 @@ class FakePyocClient:
         return self._op("job_submit", completion={"job": {"jobId": f"job-{len(self.requests)}"}})
 
     def job_get(self, job_id):
-        return self._op("job_get", job_id, completion={"job": {"jobId": job_id, "scriptName": "S", "status": self.job_status, "progress": 1.0}})
+        job = {"jobId": job_id, "scriptName": "S", "status": self.job_status, "progress": self.job_progress}
+        if self.job_distributed_progress is not None:
+            job["distributedProgress"] = self.job_distributed_progress
+        return self._op("job_get", job_id, completion={"job": job})
 
     def job_cancel(self, job_id):
         return self._op("job_cancel", job_id, completion={"job": {"jobId": job_id}})
@@ -526,6 +531,19 @@ class TransferTests(unittest.TestCase):
         with self.assertRaises(embedded.EmbeddedClientError) as raised:
             self.client.get_job("job-11")
         self.assertIn("1.6.79", str(raised.exception))
+
+    def test_computation_progress_is_its_own_axis_not_a_copy_of_the_script_progress(self):
+        # A render script sits at one overall value for its whole distributed stage while the fleet
+        # works through the tasks; the Computation bar must follow the tasks, not that value.
+        self.fake.job_status = "Processing"
+        self.fake.job_progress = 0.4
+        self.fake.job_distributed_progress = 0.75
+        job = self.client.get_job("job-13")
+        self.assertEqual((job.overall_progress, job.distributed_progress), (0.4, 0.75))
+
+        self.fake.job_distributed_progress = None
+        job = self.client.get_job("job-13")
+        self.assertEqual(job.distributed_progress, 0.0, "no distributed work: the bar stays hidden, not mirrored")
 
     def test_running_jobs_do_not_read_the_result(self):
         self.fake.job_status = "Processing"

@@ -480,7 +480,11 @@ class EmbeddedBridgeClient:
                 script_name=str(job.get("scriptName") or ""),
                 status=status,
                 overall_progress=float(job.get("progress") or 0.0),
-                distributed_progress=float(job.get("progress") or 0.0),
+                # The document carries two axes: "progress" is the whole script, "distributedProgress"
+                # the fleet tasks done over total inside its distributed stage (0 when there is none).
+                # Copying the first into the second froze the Computation bar at whatever the script
+                # reported when the stage began, while the dashboard showed the nodes moving.
+                distributed_progress=float(job.get("distributedProgress") or 0.0),
                 is_completed=status in _TERMINAL_JOB_STATES,
                 result_blob_id=asset_ids[0] if len(asset_ids) == 1 else None,
                 result_blob_ids=list(asset_ids),
