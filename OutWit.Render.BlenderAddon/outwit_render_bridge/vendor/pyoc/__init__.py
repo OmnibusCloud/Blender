@@ -6,7 +6,7 @@ Python acceptance artifact. Standard library only.
 
     import pyoc
     pyoc.load("/path/to/omnibuscloud_native.dll")          # once per process
-    with pyoc.Client("https://engine.omnibuscloud.com", "https://id.omnibuscloud.com") as client:
+    with pyoc.Client("https://engine.omnibuscloud.com", "https://auth.omnibuscloud.com") as client:
         client.set_access_token(token)                       # or client.login_browser() + wait
         client.wait(client.connect())
         scopes = client.wait(client.scopes_list())["scopes"]

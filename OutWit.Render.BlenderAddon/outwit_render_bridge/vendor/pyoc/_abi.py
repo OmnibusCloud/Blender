@@ -19,7 +19,7 @@ from ctypes import POINTER, Structure, c_size_t, c_uint8, c_uint32, c_uint64
 ABI_VERSION_MAJOR = 1
 """The ABI major this binding was written against; the library must match."""
 
-ABI_VERSION_MINOR_REQUIRED = 6
+ABI_VERSION_MINOR_REQUIRED = 7
 """The lowest ABI minor exposing every entry point this binding declares."""
 
 # --------------------------------------------------------------------------- #
@@ -100,12 +100,25 @@ class oc_credentials_options_v1(Structure):
     ]
 
 
+class oc_job_list_options_v1(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("struct_version", c_uint32),
+        ("page", c_uint32),
+        ("page_size", c_uint32),
+        ("status_filter", oc_utf8_view),
+        ("script_name_filter", oc_utf8_view),
+    ]
+
+
 # The same layout fixtures the C and C++ hosts compile against.
 assert ctypes.sizeof(oc_utf8_view) == 16, "oc_utf8_view layout"
 assert ctypes.sizeof(oc_client_options_v1) == 48, "oc_client_options_v1 layout"
 assert oc_client_options_v1.endpoint.offset == 16 and oc_client_options_v1.identity_url.offset == 32
 assert ctypes.sizeof(oc_credentials_options_v1) == 40, "oc_credentials_options_v1 layout"
 assert oc_credentials_options_v1.store_path.offset == 16 and oc_credentials_options_v1.max_age_days.offset == 32
+assert ctypes.sizeof(oc_job_list_options_v1) == 56, "oc_job_list_options_v1 layout"
+assert oc_job_list_options_v1.status_filter.offset == 24 and oc_job_list_options_v1.script_name_filter.offset == 40
 
 # --------------------------------------------------------------------------- #
 # Prototypes: name -> (restype, argtypes)
@@ -134,10 +147,11 @@ PROTOTYPES = {
     "oc_asset_query_async": _HANDLE_VIEW_OP,
     "oc_job_submit_async": _HANDLE_VIEW_OP,
     "oc_job_get_async": _HANDLE_VIEW_OP,
+    "oc_job_list_async": (oc_status, [oc_client_handle, POINTER(oc_job_list_options_v1), POINTER(oc_operation_id)]),
     "oc_job_cancel_async": _HANDLE_VIEW_OP,
     "oc_job_download_result_async": _HANDLE_VIEW_VIEW_OP,
     "oc_job_get_variable_async": _HANDLE_VIEW_VIEW_OP,
     "oc_operation_cancel": (oc_status, [oc_client_handle, oc_operation_id]),
     "oc_event_poll": (oc_status, [oc_client_handle, POINTER(c_uint8), c_size_t, POINTER(c_size_t)]),
 }
-"""Every entry point of ABI 1.6, in header order."""
+"""Every entry point of ABI 1.7, in header order."""
