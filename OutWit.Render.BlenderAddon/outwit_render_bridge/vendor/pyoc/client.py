@@ -22,6 +22,13 @@ from .errors import OperationFailed, Timeout, raise_for
 from .library import Library, make_view, require
 
 
+_ENDED_KEPT = 1024
+"""How many ends of operations nobody waited for yet are kept for a later :meth:`Client.wait`."""
+
+TERMINAL_JOB_STATES = frozenset({"Completed", "Failed", "Cancelled"})
+"""The job statuses after which nothing changes any more."""
+
+
 class Client:
     """One ``oc_client_handle``. Use as a context manager to release deterministically."""
 
@@ -37,6 +44,7 @@ class Client:
         self._endpoint = endpoint
         self._identity_url = identity_url
         self._released = False
+        self._ended: dict[int, _events.Event] = {}
 
         endpoint_view, endpoint_buffer = make_view(endpoint.encode("utf-8"))
         identity_view, identity_buffer = make_view((identity_url or "").encode("utf-8"))
@@ -98,8 +106,9 @@ class Client:
         del buffer
 
     def credentials_attach(self, store_path: str, max_age_days: int = 0) -> None:
-        """Opts into SDK-owned persistent sign-in over the shared secure store (ABI 1.6)."""
-        view, buffer = make_view(os.path.abspath(store_path).encode("utf-8"))
+        """Opts into SDK-owned persistent sign-in over the shared secure store (ABI 1.6).
+        ``~`` is the user's home; choose a folder of the host's own."""
+        view, buffer = make_view(os.path.abspath(os.path.expanduser(store_path)).encode("utf-8"))
         options = _abi.oc_credentials_options_v1()
         options.struct_size = ctypes.sizeof(_abi.oc_credentials_options_v1)
         options.struct_version = 1
@@ -143,6 +152,27 @@ class Client:
 
     def job_get(self, job_id: str) -> int:
         return self._op_view("oc_job_get_async", str(job_id))
+
+    def job_list(self, page: int = 0, page_size: int = 0, status: str = "", script_name: str = "") -> int:
+        """Lists the signed-in account's jobs, newest first (ABI 1.7). The
+        completion payload carries the page under ``jobs``: ``{"schemaVersion",
+        "page", "pageSize", "totalCount", "items": [<job documents>]}``.
+        ``page_size`` 0 selects the default (50); empty filters = unfiltered."""
+        status_view, status_buffer = make_view(status.encode("utf-8"))
+        script_view, script_buffer = make_view(script_name.encode("utf-8"))
+
+        options = _abi.oc_job_list_options_v1()
+        options.struct_size = ctypes.sizeof(_abi.oc_job_list_options_v1)
+        options.struct_version = 1
+        options.page = int(page)
+        options.page_size = int(page_size)
+        options.status_filter = status_view
+        options.script_name_filter = script_view
+
+        operation = _abi.oc_operation_id(0)
+        raise_for(self._fn("oc_job_list_async")(self._handle, byref(options), byref(operation)), "oc_job_list_async")
+        del status_buffer, script_buffer
+        return operation.value
 
     def job_cancel(self, job_id: str) -> int:
         return self._op_view("oc_job_cancel_async", str(job_id))
@@ -197,12 +227,14 @@ class Client:
     ) -> dict[str, Any]:
         """Blocks until ``operation`` reaches a terminal event; returns the completion
         payload or raises :class:`OperationFailed`. Other events seen meanwhile go to
-        ``on_event`` (progress, connection state, other operations' outcomes).
+        ``on_event`` (progress, connection state, other operations' outcomes), and the
+        outcome of another operation is kept for its own ``wait`` as well: several may be
+        started and then waited for in any order.
         For scripts and tests — UI hosts pump :meth:`poll_event` instead."""
         deadline = None if timeout is None else time.monotonic() + timeout
 
         while True:
-            event = self.poll_event()
+            event = self._ended.pop(operation, None) or self.poll_event()
             if event is None:
                 if deadline is not None and time.monotonic() > deadline:
                     raise Timeout(f"operation {operation} did not finish within {timeout} s", entry_point="wait")
@@ -214,12 +246,43 @@ class Client:
                     return event.payload
                 raise OperationFailed(event.status or _abi.OC_INTERNAL_ERROR, event.message, operation, json.loads(event.raw))
 
+            if event.is_terminal and event.operation is not None:
+                self._keep(event)
+
             if on_event is not None:
                 on_event(event)
+
+    def wait_job(
+        self,
+        job_id: str,
+        timeout: float | None = None,
+        *,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
+        interval: float = 2.0,
+    ) -> dict[str, Any]:
+        """Blocks until a job has ended and returns its document; look at ``status``, a job that
+        failed or was cancelled raises nothing. ``on_status`` gets every document read on the way.
+        The job goes on when this raises :class:`Timeout`."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        while True:
+            job = self.wait(self.job_get(job_id))["job"]
+            if on_status is not None:
+                on_status(job)
+            if job.get("status") in TERMINAL_JOB_STATES:
+                return job
+            if deadline is not None and time.monotonic() > deadline:
+                raise Timeout(f"job {job_id} did not end within {timeout} s (it is {job.get('status')})", entry_point="wait_job")
+            time.sleep(interval)
 
     # ------------------------------------------------------------------ #
     # Tools
     # ------------------------------------------------------------------ #
+
+    def _keep(self, event: _events.Event) -> None:
+        self._ended[event.operation] = event
+        while len(self._ended) > _ENDED_KEPT:
+            self._ended.pop(next(iter(self._ended)), None)
 
     def _fn(self, name: str):
         return self._library.fn(name)

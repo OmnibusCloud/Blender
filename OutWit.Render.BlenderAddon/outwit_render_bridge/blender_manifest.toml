@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "omnibuscloud_render_bridge"
-version = "3.0.1"
+version = "4.0.0"
 name = "OmnibusCloud Render Bridge"
 tagline = "Render on OmnibusCloud from Blender: still, tiled, animation, video, bake-and-render"
 maintainer = "OutWit"

@@ -16,6 +16,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 
@@ -86,13 +88,14 @@ class FakePyocClient:
         self.variable_errors: dict[str, str] = {}
         self.assets: dict[str, dict] = {}
         self.attached_store = None
+        self.silent: set[str] = set()  # calls the server does not answer: the test does, with emit()
 
     # -- helpers ------------------------------------------------------------
     def _op(self, name, *args, completion=None, events=None, manual=False):
         self.calls.append((name, *args))
         self.next_operation += 1
         operation = self.next_operation
-        if manual:
+        if manual or name in self.silent:
             return operation  # the test completes it with emit()
         # One queue for everything, like the real client: progress/state events carry the
         # operation id (or none), the terminal event closes it.
@@ -198,17 +201,6 @@ class FakePyocClient:
     def drain_events(self):
         while self.queue:
             yield self.queue.pop(0)
-
-    def wait(self, operation, timeout=None, on_event=None, interval=0.0):
-        while self.queue:
-            event = self.queue.pop(0)
-            if event.operation == operation and event.is_terminal:
-                if event.is_completed:
-                    return event.payload
-                raise pyoc.OperationFailed(event.status or pyoc.OC_INTERNAL_ERROR, event.message, operation, json.loads(event.raw))
-            if on_event is not None:
-                on_event(event)
-        raise pyoc.Timeout(f"operation {operation} has no terminal event queued")
 
 
 def _client(**kwargs) -> tuple:
@@ -550,6 +542,56 @@ class TransferTests(unittest.TestCase):
         job = self.client.get_job("job-12")
         self.assertEqual((job.status, job.is_completed, job.result_blob_ids), ("Processing", False, []))
         self.assertNotIn("job_get_variable", [c[0] for c in self.fake.calls])
+
+
+class NoAnswerTests(unittest.TestCase):
+    """The line is away: the SDK keeps an operation for two minutes, and Blender must not stand still."""
+
+    def setUp(self):
+        self.client, self.fake = _signed_in_client()
+        self.client.get_session_state()
+        self.fake.silent = {"job_get", "job_cancel"}
+        self.polls: list = []
+        self.poller = threading.Thread(target=self._poll, daemon=True)
+
+    def _poll(self):
+        try:
+            self.polls.append(self.client.get_job("job-1"))
+        except embedded.EmbeddedClientError as ex:
+            self.polls.append(ex)
+
+    def _poll_and_wait_for_its_call(self) -> int:
+        self.poller.start()
+        deadline = time.monotonic() + 5
+        while "job_get" not in [c[0] for c in self.fake.calls] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return self.fake.next_operation
+
+    def test_the_heartbeat_does_not_wait_for_a_poll_without_an_answer(self):
+        operation = self._poll_and_wait_for_its_call()
+
+        started = time.monotonic()
+        self.assertTrue(self.client.get_session_state().can_launch)
+        self.client.get_bridge_status()
+        self.assertLess(time.monotonic() - started, 1.0)
+
+        self.fake.emit(FakeEvent(pyoc.events.OPERATION_COMPLETED, operation, {"job": {"jobId": "job-1", "status": "Processing"}}))
+        self.client.get_session_state()  # the heartbeat folds the event, and the poll gets it all the same
+        self.poller.join(5)
+        self.assertEqual([p.status for p in self.polls], ["Processing"])
+
+    def test_a_poll_that_failed_says_why(self):
+        operation = self._poll_and_wait_for_its_call()
+        self.fake.emit(FakeEvent(pyoc.events.OPERATION_FAILED, operation, {}, status=pyoc.OC_NETWORK_ERROR, message="no connection"))
+        self.poller.join(5)
+        self.assertEqual([str(p) for p in self.polls], ["job status failed: no connection"])
+        self.assertTrue(self.client.get_session_state().can_launch, "the SDK opens the new connection itself")
+
+    def test_a_cancel_does_not_wait_for_its_answer(self):
+        started = time.monotonic()
+        self.assertTrue(self.client.cancel_job("job-1"))
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn(("job_cancel", "job-1"), self.fake.calls)
 
 
 class RenderSettingsTests(unittest.TestCase):

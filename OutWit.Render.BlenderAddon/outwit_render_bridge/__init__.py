@@ -1,7 +1,7 @@
 bl_info = {
     "name": "OmnibusCloud Render Bridge",
     "author": "OutWit",
-    "version": (3, 0, 1),
+    "version": (4, 0, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > OmnibusCloud",
     "description": "Render on OmnibusCloud from Blender through the embedded native SDK client",

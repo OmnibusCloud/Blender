@@ -90,6 +90,12 @@ _ENGINE_SUFFIX = {0: "Cycles", 1: "Eevee", 2: "GreasePencil"}
 
 _TERMINAL_JOB_STATES = ("Completed", "Failed", "Cancelled", "Canceled")
 
+# Between two looks at the SDK's events while an operation is waited for.
+_EVENT_INTERVAL = 0.02
+
+# What a call from a button or the heartbeat may take: Blender stands still for as long.
+_UI_PATIENCE = 15.0
+
 
 class EmbeddedClientError(BridgeClientError):
     """The message an operator shows; a ``BridgeClientError`` so the operators' handling is unchanged."""
@@ -108,6 +114,14 @@ class _Transfer:
     payload: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     target_path: str = ""
+
+
+@dataclass
+class _Awaited:
+    """An operation somebody waits for: how many do, and its terminal event once it is there."""
+
+    waiters: int = 0
+    event: Any = None
 
 
 @dataclass
@@ -162,6 +176,7 @@ class EmbeddedBridgeClient:
         addon_version: str = "",
     ):
         self._lock = threading.RLock()
+        self._news = threading.Condition(self._lock)
         self._server_url = server_url
         self._identity_url = identity_url
         self._session_store_path = session_store_path
@@ -180,6 +195,7 @@ class EmbeddedBridgeClient:
         self._pending_login: int | None = None
         self._pending_restore: int | None = None
         self._pending_connect: int | None = None
+        self._awaited: dict[int, _Awaited] = {}
         self._transfers: dict[int, _Transfer] = {}
         self._downloads: dict[str, _ResultDownload] = {}
         self._results_by_job: dict[str, list[str]] = {}
@@ -256,11 +272,11 @@ class EmbeddedBridgeClient:
                     # opening the browser over a session that is about to come back.
                     operation, self._pending_restore = self._pending_restore, None
                     try:
-                        self._client.wait(operation, timeout=60, on_event=self._fold)
+                        self._wait(operation, "restore", timeout=60)
                         self._signed_in = True
                         self._start_connect()
                         return BeginSignInResponse(started=True, requires_browser=False, message="Session restored.")
-                    except pyoc.OperationFailed:
+                    except EmbeddedClientError:
                         pass
                 self._pending_login = self._client.login_browser()
             except pyoc.OcError as ex:
@@ -271,13 +287,14 @@ class EmbeddedBridgeClient:
     def sign_out(self) -> bool:
         with self._lock:
             self._pump()
+            # First, so that a poll of the job on another thread does not connect again meanwhile.
+            self._signed_in = False
             try:
                 if self._connected or self._connecting:
-                    self._client.wait(self._client.close(), timeout=30)
-                self._client.wait(self._client.logout(), timeout=30)
-            except pyoc.OcError as ex:
+                    self._wait(self._client.close(), "close", timeout=30)
+                self._wait(self._client.logout(), "sign out", timeout=30)
+            except (pyoc.OcError, EmbeddedClientError) as ex:
                 self._last_error = str(ex)
-            self._signed_in = False
             self._connected = False
             self._connecting = False
             self._pending_login = None
@@ -300,7 +317,7 @@ class EmbeddedBridgeClient:
     def get_execution_scope_options(self) -> ExecutionScopeOptionsResponse:
         with self._lock:
             self._ensure_connected()
-            scopes = self._wait(self._client.scopes_list(), "scopes")["scopes"]
+            scopes = self._wait(self._client.scopes_list(), "scopes", timeout=_UI_PATIENCE)["scopes"]
             return ExecutionScopeOptionsResponse(
                 can_run_on_all_clients=bool(scopes.get("canRunOnAllClients")),
                 groups=[
@@ -492,11 +509,14 @@ class EmbeddedBridgeClient:
             )
 
     def cancel_job(self, job_id: str) -> bool:
+        """Asks for the cancel and does not wait for the answer: the button runs on Blender's main
+        thread, and the SDK itself sends the request again when the line is away. The job's monitor
+        sees the cancelled job."""
         with self._lock:
             self._ensure_connected()
             try:
-                self._wait(self._client.job_cancel(job_id), "job cancel")
-            except EmbeddedClientError:
+                self._client.job_cancel(job_id)
+            except pyoc.OcError:
                 return False
             return True
 
@@ -613,6 +633,10 @@ class EmbeddedBridgeClient:
             return
         if event.operation is None:
             return
+        awaited = self._awaited.get(event.operation)
+        if awaited is not None and event.is_terminal:
+            awaited.event = event
+            self._news.notify_all()
         if event.operation == self._pending_restore and event.is_terminal:
             self._pending_restore = None
             if event.is_completed:
@@ -678,15 +702,34 @@ class EmbeddedBridgeClient:
         self._pending_connect = None
         self._connected = True
 
-    def _wait(self, operation: int, what: str, timeout: float | None = 300.0) -> dict[str, Any]:
-        try:
-            return self._client.wait(operation, timeout=timeout, on_event=self._fold)
-        except pyoc.OperationFailed as ex:
-            if ex.status == pyoc.OC_UNAUTHORIZED:
+    def _wait(self, operation: int, what: str, timeout: float = 300.0) -> dict[str, Any]:
+        """Waits for an operation and returns its payload. The lock is free between the looks at the
+        events, also for a caller that holds it (a condition lets go of it whole): the SDK keeps an
+        operation for two minutes when the line is away, and the panel's heartbeat on Blender's main
+        thread needs the lock for its status. Whoever looks first folds the event for everybody."""
+        deadline = time.monotonic() + timeout
+        with self._news:
+            awaited = self._awaited.setdefault(operation, _Awaited())
+            awaited.waiters += 1
+            try:
+                self._pump()
+                while awaited.event is None:
+                    if time.monotonic() > deadline:
+                        raise EmbeddedClientError(f"{what} failed: no answer within {int(timeout)} s")
+                    self._news.wait(_EVENT_INTERVAL)
+                    self._pump()
+            finally:
+                awaited.waiters -= 1
+                if awaited.waiters == 0:
+                    self._awaited.pop(operation, None)
+
+            event = awaited.event
+            if event.is_completed:
+                return event.payload
+            if event.status == pyoc.OC_UNAUTHORIZED:
                 self._signed_in = False
-            raise EmbeddedClientError(f"{what} failed: {ex}") from ex
-        except pyoc.OcError as ex:
-            raise EmbeddedClientError(f"{what} failed: {ex}") from ex
+            failure = pyoc.OperationFailed(event.status or pyoc.OC_INTERNAL_ERROR, event.message, operation, {})
+            raise EmbeddedClientError(f"{what} failed: {failure}") from failure
 
     def _submit(self, request: Any) -> dict[str, Any]:
         with self._lock:
